@@ -1,9 +1,16 @@
 
 import { Hono } from "hono";
-import { createDbClient } from "./db/client";
+import { checkDatabase } from "./services/database.service";
+
+import societyRoutes from "./routes/society.routes";
+import authRoutes from "./routes/auth.routes";
+
+import { authMiddleware } from "./middleware/auth.middleware";
+import { requireRole } from "./middleware/role.middleware";
 
 type Bindings = {
   HYPERDRIVE: Hyperdrive;
+  JWT_SECRET: string;
 };
 
 const app = new Hono<{ Bindings: Bindings }>();
@@ -17,32 +24,52 @@ app.get("/api/health", (c) => {
 });
 
 app.get("/api/db-test", async (c) => {
-  const client = createDbClient(
-    c.env.HYPERDRIVE.connectionString
-  );
-
   try {
-    await client.connect();
-
-    const result = await client.query(
-      "SELECT NOW() AS database_time, current_database() AS database_name"
+    const result = await checkDatabase(
+      c.env.HYPERDRIVE.connectionString
     );
 
-    return c.json({
-      status: "CONNECTED",
-      database: result.rows[0].database_name,
-      databaseTime: result.rows[0].database_time,
-    });
+    return c.json(result);
   } catch (error) {
     console.error("Database connection failed:", error);
 
-    return c.json({
-      status: "ERROR",
-      message: "Unable to connect to the database",
-    }, 500);
-  } finally {
-    await client.end();
+    return c.json(
+      {
+        status: "ERROR",
+        message: "Unable to connect to the database",
+      },
+      500
+    );
   }
 });
+
+app.get("/api/me", authMiddleware, (c) => {
+  return c.json({
+    message: "Authenticated successfully",
+    user: c.get("auth"),
+  });
+});
+
+app.get(
+  "/admin-only",
+  authMiddleware,
+  requireRole("ADMIN"),
+  (c) => c.json({ message: "Admin access granted" })
+);
+
+app.route("/api/auth", authRoutes);
+app.use(
+  "/api/societies",
+  authMiddleware,
+  requireRole("ADMIN")
+);
+
+app.use(
+  "/api/societies/*",
+  authMiddleware,
+  requireRole("ADMIN")
+);
+
+app.route("/api/societies", societyRoutes);
 
 export default app;

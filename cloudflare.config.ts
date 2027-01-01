@@ -18,6 +18,7 @@ export default defineConfig({
       HYPERDRIVE: bindings.hyperdrive({
         id: "e879a95daf924e05a3ab588dd90eae60",
       }),
+	  JWT_SECRET: bindings.secret(),
     },
   },
 });
