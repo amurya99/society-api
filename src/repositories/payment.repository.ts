@@ -1,5 +1,5 @@
-
 import { createDbClient } from "../db/client";
+import { createAuditLog } from "./audit.repository";
 
 export type PaymentMode =
   | "UPI"
@@ -66,64 +66,73 @@ export async function createPayment(
 
   try {
     await client.connect();
+    await client.query("BEGIN");
 
-    const result = await client.query<Payment>(
-      `INSERT INTO payments (
-         society_id,
-         flat_id,
-         receipt_number,
-         amount_paid,
-         payment_date,
-         payment_mode,
-         transaction_reference,
-         payment_status,
-         remarks,
-         recorded_by
-       )
-       SELECT
-         f.society_id,
-         f.flat_id,
-         $3,
-         $4,
-         $5,
-         $6,
-         $7,
-         'PENDING_VERIFICATION',
-         $8,
-         $9
-       FROM flats f
-       WHERE f.flat_id = $1
-         AND f.society_id = $2
-         AND f.is_active = TRUE
-       RETURNING
-         payment_id,
-         society_id,
-         flat_id,
-         receipt_number,
-         amount_paid,
-         payment_date,
-         payment_mode,
-         transaction_reference,
-         payment_status,
-         remarks,
-         recorded_by,
-         verified_by,
-         verified_at,
-         created_at`,
-      [
-        input.flatId,
-        input.societyId,
-        input.receiptNumber,
-        input.amountPaid,
-        input.paymentDate,
-        input.paymentMode,
-        input.transactionReference ?? null,
-        input.remarks ?? null,
-        input.recordedBy,
-      ]
-    );
+    try {
+      const result = await client.query<Payment>(
+        `INSERT INTO payments (
+          society_id,
+          flat_id,
+          receipt_number,
+          amount_paid,
+          payment_date,
+          payment_mode,
+          transaction_reference,
+          payment_status,
+          remarks,
+          recorded_by
+        )
+        SELECT
+          $2, flat_id, $3, $4, $5, $6, $7,
+          'PENDING_VERIFICATION', $8, $9
+        FROM flats
+        WHERE flat_id = $1
+          AND society_id = $2
+          AND is_active = TRUE
+        RETURNING *`,
+        [
+          input.flatId,
+          input.societyId,
+          input.receiptNumber,
+          input.amountPaid,
+          input.paymentDate,
+          input.paymentMode,
+          input.transactionReference ?? null,
+          input.remarks ?? null,
+          input.recordedBy,
+        ]
+      );
 
-    return result.rows[0] ?? null;
+      const payment = result.rows[0];
+
+      if (!payment) {
+        await client.query("COMMIT");
+        return null;
+      }
+
+      await createAuditLog(client, {
+        societyId: input.societyId,
+        userId: input.recordedBy,
+        action: "PAYMENT_CREATED",
+        entityName: "payments",
+        entityId: payment.payment_id,
+        oldValues: null,
+        newValues: {
+          flat_id: payment.flat_id,
+          receipt_number: payment.receipt_number,
+          amount_paid: payment.amount_paid,
+          payment_mode: payment.payment_mode,
+          payment_status: payment.payment_status,
+        },
+      });
+
+      await client.query("COMMIT");
+
+      return payment;
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    }
   } finally {
     await client.end();
   }
@@ -139,35 +148,62 @@ export async function confirmPayment(
 
   try {
     await client.connect();
+    await client.query("BEGIN");
 
-    const result = await client.query<Payment>(
-      `UPDATE payments
-       SET
-         payment_status = 'CONFIRMED',
-         verified_by = $3,
-         verified_at = CURRENT_TIMESTAMP
-       WHERE payment_id = $1
-         AND society_id = $2
-         AND payment_status = 'PENDING_VERIFICATION'
-       RETURNING
-         payment_id,
-         society_id,
-         flat_id,
-         receipt_number,
-         amount_paid,
-         payment_date,
-         payment_mode,
-         transaction_reference,
-         payment_status,
-         remarks,
-         recorded_by,
-         verified_by,
-         verified_at,
-         created_at`,
-      [paymentId, societyId, verifiedBy]
-    );
+    try {
+      const existingResult = await client.query<Payment>(
+        `SELECT *
+         FROM payments
+         WHERE payment_id = $1
+           AND society_id = $2
+           AND payment_status = 'PENDING_VERIFICATION'
+         FOR UPDATE`,
+        [paymentId, societyId]
+      );
 
-    return result.rows[0] ?? null;
+      const existingPayment = existingResult.rows[0];
+
+      if (!existingPayment) {
+        await client.query("COMMIT");
+        return null;
+      }
+
+      const updateResult = await client.query<Payment>(
+        `UPDATE payments
+         SET payment_status = 'CONFIRMED',
+             verified_by = $3,
+             verified_at = CURRENT_TIMESTAMP
+         WHERE payment_id = $1
+           AND society_id = $2
+         RETURNING *`,
+        [paymentId, societyId, verifiedBy]
+      );
+
+      const updatedPayment = updateResult.rows[0];
+
+      await createAuditLog(client, {
+        societyId,
+        userId: verifiedBy,
+        action: "PAYMENT_CONFIRMED",
+        entityName: "payments",
+        entityId: paymentId,
+        oldValues: {
+          payment_status: existingPayment.payment_status,
+        },
+        newValues: {
+          payment_status: updatedPayment.payment_status,
+          verified_by: updatedPayment.verified_by,
+          verified_at: updatedPayment.verified_at,
+        },
+      });
+
+      await client.query("COMMIT");
+
+      return updatedPayment;
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    }
   } finally {
     await client.end();
   }
@@ -260,6 +296,10 @@ export async function getPaymentsBySociety(
          recorded_by,
          verified_by,
          verified_at,
+         created_at,
+         verified_at,
+         voided_by,
+         voided_at,
          created_at
        FROM payments
        ${whereClause}
@@ -288,25 +328,68 @@ export async function rejectPayment(
 
   try {
     await client.connect();
+    await client.query("BEGIN");
 
-    const result = await client.query<Payment>(
-      `UPDATE payments
-       SET payment_status = 'REJECTED',
-           verified_by = $3,
-           verified_at = CURRENT_TIMESTAMP,
-           remarks = CASE
-             WHEN remarks IS NULL OR remarks = ''
-             THEN $4
-             ELSE remarks || E'\\nRejection reason: ' || $4
-           END
-       WHERE payment_id = $1
-         AND society_id = $2
-         AND payment_status = 'PENDING_VERIFICATION'
-       RETURNING *`,
-      [paymentId, societyId, verifiedBy, rejectionReason]
-    );
+    try {
+      const existingResult = await client.query<Payment>(
+        `SELECT *
+         FROM payments
+         WHERE payment_id = $1
+           AND society_id = $2
+           AND payment_status = 'PENDING_VERIFICATION'
+         FOR UPDATE`,
+        [paymentId, societyId]
+      );
 
-    return result.rows[0] ?? null;
+      const existingPayment = existingResult.rows[0];
+
+      if (!existingPayment) {
+        await client.query("COMMIT");
+        return null;
+      }
+
+      const updateResult = await client.query<Payment>(
+        `UPDATE payments
+         SET payment_status = 'REJECTED',
+             verified_by = $3,
+             verified_at = CURRENT_TIMESTAMP,
+             remarks = CASE
+               WHEN remarks IS NULL OR remarks = ''
+               THEN $4
+               ELSE remarks || E'\\nRejection reason: ' || $4
+             END
+         WHERE payment_id = $1
+           AND society_id = $2
+         RETURNING *`,
+        [paymentId, societyId, verifiedBy, rejectionReason]
+      );
+
+      const updatedPayment = updateResult.rows[0];
+
+      await createAuditLog(client, {
+        societyId,
+        userId: verifiedBy,
+        action: "PAYMENT_REJECTED",
+        entityName: "payments",
+        entityId: paymentId,
+        oldValues: {
+          payment_status: existingPayment.payment_status,
+        },
+        newValues: {
+          payment_status: updatedPayment.payment_status,
+          verified_by: updatedPayment.verified_by,
+          verified_at: updatedPayment.verified_at,
+          rejection_reason: rejectionReason,
+        },
+      });
+
+      await client.query("COMMIT");
+
+      return updatedPayment;
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    }
   } finally {
     await client.end();
   }
@@ -323,25 +406,68 @@ export async function voidPayment(
 
   try {
     await client.connect();
+    await client.query("BEGIN");
 
-    const result = await client.query<Payment>(
-      `UPDATE payments
-       SET payment_status = 'VOIDED',
-           voided_by = $3,
-           voided_at = CURRENT_TIMESTAMP,
-           remarks = CASE
-             WHEN remarks IS NULL OR remarks = ''
-             THEN 'Void reason: ' || $4
-             ELSE remarks || E'\\nVoid reason: ' || $4
-           END
-       WHERE payment_id = $1
-         AND society_id = $2
-         AND payment_status IN ('PENDING_VERIFICATION', 'CONFIRMED')
-       RETURNING *`,
-      [paymentId, societyId, voidedBy, voidReason]
-    );
+    try {
+      const existingResult = await client.query<Payment>(
+        `SELECT *
+         FROM payments
+         WHERE payment_id = $1
+           AND society_id = $2
+           AND payment_status IN ('PENDING_VERIFICATION', 'CONFIRMED')
+         FOR UPDATE`,
+        [paymentId, societyId]
+      );
 
-    return result.rows[0] ?? null;
+      const existingPayment = existingResult.rows[0];
+
+      if (!existingPayment) {
+        await client.query("COMMIT");
+        return null;
+      }
+
+      const updateResult = await client.query<Payment>(
+        `UPDATE payments
+         SET payment_status = 'VOIDED',
+             voided_by = $3,
+             voided_at = CURRENT_TIMESTAMP,
+             remarks = CASE
+               WHEN remarks IS NULL OR remarks = ''
+               THEN 'Void reason: ' || $4
+               ELSE remarks || E'\\nVoid reason: ' || $4
+             END
+         WHERE payment_id = $1
+           AND society_id = $2
+         RETURNING *`,
+        [paymentId, societyId, voidedBy, voidReason]
+      );
+
+      const updatedPayment = updateResult.rows[0];
+
+      await createAuditLog(client, {
+        societyId,
+        userId: voidedBy,
+        action: "PAYMENT_VOIDED",
+        entityName: "payments",
+        entityId: paymentId,
+        oldValues: {
+          payment_status: existingPayment.payment_status,
+        },
+        newValues: {
+          payment_status: updatedPayment.payment_status,
+          voided_by: updatedPayment.voided_by,
+          voided_at: updatedPayment.voided_at,
+          void_reason: voidReason,
+        },
+      });
+
+      await client.query("COMMIT");
+
+      return updatedPayment;
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    }
   } finally {
     await client.end();
   }
