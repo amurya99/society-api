@@ -6,6 +6,7 @@ import authRoutes from "./routes/auth.routes";
 import buildingRoutes from "./routes/building.routes";
 import flatRoutes from "./routes/flat.routes";
 import flatMembershipRoutes from "./routes/flat-membership.routes";
+import userRoutes from "./routes/user.routes";
 
 import { authMiddleware } from "./middleware/auth.middleware";
 import { requireRole } from "./middleware/role.middleware";
@@ -108,6 +109,19 @@ app.use(
   requireRole("ADMIN")
 );
 
+app.use(
+  "/api/users",
+  authMiddleware,
+  requireRole("ADMIN")
+);
+
+app.use(
+  "/api/users/*",
+  authMiddleware,
+  requireRole("ADMIN")
+);
+
+app.route("/api/users", userRoutes);
 app.route("/api/flat-memberships", flatMembershipRoutes);
 app.route("/api/flats", flatRoutes);
 app.route("/api/buildings", buildingRoutes);
