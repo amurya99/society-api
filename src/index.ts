@@ -1,4 +1,3 @@
-
 import { Hono } from "hono";
 import { checkDatabase } from "./services/database.service";
 
@@ -6,6 +5,7 @@ import societyRoutes from "./routes/society.routes";
 import authRoutes from "./routes/auth.routes";
 import buildingRoutes from "./routes/building.routes";
 import flatRoutes from "./routes/flat.routes";
+import flatMembershipRoutes from "./routes/flat-membership.routes";
 
 import { authMiddleware } from "./middleware/auth.middleware";
 import { requireRole } from "./middleware/role.middleware";
@@ -96,6 +96,19 @@ app.use(
   requireRole("ADMIN")
 );
 
+app.use(
+  "/api/flat-memberships",
+  authMiddleware,
+  requireRole("ADMIN")
+);
+
+app.use(
+  "/api/flat-memberships/*",
+  authMiddleware,
+  requireRole("ADMIN")
+);
+
+app.route("/api/flat-memberships", flatMembershipRoutes);
 app.route("/api/flats", flatRoutes);
 app.route("/api/buildings", buildingRoutes);
 app.route("/api/societies", societyRoutes);
